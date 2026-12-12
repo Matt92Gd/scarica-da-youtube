@@ -1,0 +1,110 @@
+name: Installer
+
+# Crea l'installer, lo prova (installa, verifica, disinstalla) e, se parte da un'etichetta vX.Y.Z, lo pubblica nelle Release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Versione
+        run: |
+          $v = [regex]::Match((Get-Content scarica_youtube.pyw -Raw), 'VERSIONE = "([\d.]+)"').Groups[1].Value
+          if (-not $v) { throw "versione non trovata" }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$v") { throw "etichetta $env:GITHUB_REF_NAME, ma l'app dice $v" }
+          "VERSIONE=$v" >> $env:GITHUB_ENV
+
+      - name: App
+        run: |
+          pip install pyinstaller pillow
+          pyinstaller --noconfirm --windowed --name ScaricaDaYouTube --icon icona.ico --add-data "icona.ico;." --add-data "icona.png;." --add-data "fine.wav;." scarica_youtube.pyw
+          if ($LASTEXITCODE) { throw "pyinstaller" }
+
+      - name: Strumenti (con controllo SHA-256)
+        run: |
+          $ErrorActionPreference = "Stop"
+          mkdir scarichi, dist\ScaricaDaYouTube\strumenti | Out-Null
+          function Confronta($file, $elenco) {
+            $h = (Get-FileHash $file -Algorithm SHA256).Hash
+            if ((Get-Content $elenco -Raw) -notmatch $h) { throw "SHA-256 diverso: $file" }
+            "$file ok $h"
+          }
+          $s = "dist\ScaricaDaYouTube\strumenti"
+          gh release download -R yt-dlp/yt-dlp -p yt-dlp.exe -p SHA2-256SUMS -D scarichi
+          if ($LASTEXITCODE) { throw "yt-dlp" }
+          Confronta scarichi\yt-dlp.exe scarichi\SHA2-256SUMS
+          gh release download -R denoland/deno -p deno-x86_64-pc-windows-msvc.zip -p deno-x86_64-pc-windows-msvc.zip.sha256sum -D scarichi
+          if ($LASTEXITCODE) { throw "deno" }
+          Confronta scarichi\deno-x86_64-pc-windows-msvc.zip scarichi\deno-x86_64-pc-windows-msvc.zip.sha256sum
+          curl.exe -fsSL --retry 3 -o scarichi\ffmpeg.zip https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+          if ($LASTEXITCODE) { throw "ffmpeg" }
+          curl.exe -fsSL --retry 3 -o scarichi\ffmpeg.sha256 https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256
+          if ($LASTEXITCODE) { throw "ffmpeg sha256" }
+          Confronta scarichi\ffmpeg.zip scarichi\ffmpeg.sha256
+          Copy-Item scarichi\yt-dlp.exe $s
+          Expand-Archive scarichi\deno-x86_64-pc-windows-msvc.zip $s
+          Expand-Archive scarichi\ffmpeg.zip scarichi\ffmpeg
+          $f = Get-ChildItem scarichi\ffmpeg -Directory | Select-Object -First 1
+          Copy-Item "$f\bin\ffmpeg.exe", "$f\bin\ffprobe.exe" $s
+          Copy-Item "$f\LICENSE" "$s\LICENZA-ffmpeg.txt"
+
+      - name: Installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DVersione=$env:VERSIONE" installer.iss
+          if ($LASTEXITCODE) { throw "Inno Setup" }
+
+      - name: Prova (installa, verifica, disinstalla)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = "uscita\ScaricaDaYouTube-Setup-$env:VERSIONE.exe"
+          $p = Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=desktop" -Wait -PassThru
+          if ($p.ExitCode) { throw "installazione: $($p.ExitCode)" }
+          $casa = "$env:LOCALAPPDATA\Programs\ScaricaDaYouTube"
+          $esito = "$env:RUNNER_TEMP\esito.txt"
+          $p = Start-Process "$casa\ScaricaDaYouTube.exe" "--verifica `"$esito`"" -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "verifica bloccata" }
+          Get-Content $esito
+          if ((Get-Content $esito -Raw) -notmatch "TUTTO OK") { throw "verifica non riuscita" }
+          foreach ($n in "yt-dlp", "ffmpeg", "ffprobe", "deno") {
+            if (-not (Select-String -Path $esito -SimpleMatch "$n ok $casa\strumenti")) { throw "$n non e' quello incluso" }
+          }
+          $l = "$([Environment]::GetFolderPath('Desktop'))\Scarica da YouTube.lnk"
+          if (-not (Test-Path $l)) { throw "manca il collegamento sul desktop" }
+          Start-Process "$casa\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+          Start-Sleep 5
+          if ((Test-Path "$casa\ScaricaDaYouTube.exe") -or (Test-Path $l)) { throw "disinstallazione incompleta" }
+          "Installato, verificato e disinstallato."
+          Get-Item $setup | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: uscita/*.exe
+          retention-days: 7
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        run: |
+          $f = "uscita\ScaricaDaYouTube-Setup-$env:VERSIONE.exe"
+          "SHA-256: ``$((Get-FileHash $f).Hash)``" | Set-Content note.md
+          gh release create $env:GITHUB_REF_NAME $f --title "Scarica da YouTube $env:VERSIONE" --notes-file note.md
+          if ($LASTEXITCODE) { throw "release" }

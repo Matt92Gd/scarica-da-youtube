@@ -1,0 +1,11 @@
+build/
+dist/
+uscita/
+scarichi/
+__pycache__/
+*.spec
+App/
+ritmo.json
+preferenze.json
+playlist_seguite.json
+gia-scaricati*.txt
