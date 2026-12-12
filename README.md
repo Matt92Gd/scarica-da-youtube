@@ -32,6 +32,7 @@ App per Windows che scarica video, playlist e canali interi da YouTube. Si incol
 **Non farsi bloccare**
 - Il riquadro **Prima del limite** stima quanti video puoi ancora scaricare nell'ora (circa 450). Finiti quelli, l'app aspetta e riprende da sola.
 - Se YouTube blocca lo stesso, fa pause di 20, 40 e poi 60 minuti.
+- In pausa vedi a che ora riparte, a che ora dovrebbe finire e, dopo un blocco, da quando puoi scaricare di nuovo tanti video. Con **Riparti ora** salti l'attesa, a tuo rischio.
 
 **Comodità**
 - Velocità, tempo rimasto, errori e spazio libero sempre visibili.

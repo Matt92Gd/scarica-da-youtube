@@ -1,5 +1,6 @@
 """Scarica da YouTube: finestra semplice che usa yt-dlp."""
 import base64
+import collections
 import ctypes
 import io
 import json
@@ -21,7 +22,7 @@ from xml.sax.saxutils import escape
 
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
-VERSIONE = "1.0.0"
+VERSIONE = "1.1.0"
 QUI = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 RISORSE = getattr(sys, "_MEIPASS", QUI)  # icona e suono
 STRUMENTI = os.path.join(QUI, "strumenti")  # yt-dlp, ffmpeg e Deno messi dall'installer
@@ -154,6 +155,14 @@ def secondi(testo):
 def orario(s):
     s = int(s)
     return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def ore(t):
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+def durata(minuti):
+    return f"{int(minuti // 60)} h {int(minuti % 60)} min" if minuti >= 60 else f"{int(minuti) + 1} min"
 
 
 def avvisa(titolo, testo, suono=None):
@@ -308,6 +317,25 @@ class Ritmo:
             return 0
 
 
+    def piano(self, video, costo, da=0):
+        """(quando potrà partire ognuno dei prossimi «video», quando il conteggio torna a zero)."""
+        ora = time.time()
+        with self.lock:
+            dati = collections.deque(d for d in self.dati if ora - 3600 < d[0] <= ora)
+        vuoto = dati[-1][0] + 3600 if dati else ora
+        usate, t, partenze = sum(d[1] for d in dati), max(ora, da), []
+        for _ in range(video):
+            while dati and (dati[0][0] <= t - 3600 or usate + costo > RICHIESTE_ORA):
+                prima, k = dati.popleft()
+                usate -= k
+                t = max(t, prima + 3600)
+            partenze.append(t)
+            dati.append((t, costo))
+            usate += costo
+            t += 3  # secondi per video, misurati scaricando le sigle 3 alla volta
+        return partenze, vuoto
+
+
 class Motore:
     """Legge la lista e scarica. Parla con la finestra solo tramite self.eventi."""
 
@@ -326,7 +354,18 @@ class Motore:
         self.blocchi = 0  # blocchi di YouTube di fila
         self.persa = ""  # errore di scrittura nella cartella scelta
         self.ritmo_fino = 0
+        self.forzato = False  # «Riparti ora»: niente freno fino alla fine o al prossimo blocco di YouTube
         self.ritmo = Ritmo()
+
+    @property
+    def costo(self):
+        return MODI[0][0] + (6 if self.account else 0)  # richieste per video
+
+    def forza(self):
+        with self.lock:
+            self.forzato = True
+            self.ritmo_fino = 0
+            self.pausa_fino = min(self.pausa_fino, time.time())
 
     def _avvia(self, cmd, **kw):
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
@@ -413,11 +452,16 @@ class Motore:
             except queue.Empty:
                 return
             while not self.stop.is_set():
-                attesa = self.ritmo.prenota(MODI[0][0])
+                if time.time() < self.pausa_fino:  # YouTube ha bloccato mentre si aspettava il turno
+                    self.stop.wait(0.5)
+                    continue
+                attesa = self.ritmo.prenota(MODI[0][0], comunque=self.forzato)
                 if not attesa:
                     break
-                self.ritmo_fino = time.time() + attesa
-                self.stop.wait(min(attesa, 5))
+                with self.lock:
+                    if not self.forzato:
+                        self.ritmo_fino = time.time() + attesa
+                self.stop.wait(min(attesa, 1))
             if self.stop.is_set():
                 return
             partito = time.time()
@@ -427,6 +471,7 @@ class Motore:
                     if esito == "limite":
                         self.pausa_fino = time.time() + ATTESE_LIMITE[min(self.blocchi, len(ATTESE_LIMITE) - 1)]
                         self.blocchi += 1
+                        self.forzato = False
                     elif esito == "fatto":
                         self.blocchi = 0
             if esito == "limite":
@@ -734,6 +779,7 @@ class App(tk.Tk):
         self.link.pack(side="left", fill="both", expand=True)
         self.link.bind("<Return>", lambda e: self.avvia())
         self.bottone(riga, "Incolla", "incolla", self.incolla, "Card.TButton").pack(side="left", padx=u(10))
+        self.in_pausa = False
         self.b_avvia = self.bottone(riga, "Scarica", "scarica", self.avvia, "Accento.TButton")
         self.b_avvia.pack(side="left")
         self.b_ferma = self.bottone(riga, "Ferma", "ferma", self.ferma, "Card.TButton")
@@ -1016,7 +1062,11 @@ class App(tk.Tk):
         libere, _ = (m.ritmo if m else Ritmo()).attesa_per(0)
         restano, pieno = libere // per_video, RICHIESTE_ORA // per_video
         ferma = max(m.pausa_fino, m.ritmo_fino) - time.time() if m else 0
-        if ferma > 0:
+        if ferma > 0:  # dopo un blocco di YouTube può servire altro tempo perché si liberi il conteggio dell'app
+            ferma = m.ritmo.piano(1, m.costo, m.pausa_fino)[0][0] - time.time()
+        if m and m.forzato:
+            testo, colore = "Senza freno", GIALLO
+        elif ferma > 0:
             testo, colore = f"Pausa {int(ferma / 60) + 1} min", ROSSO
         else:
             testo, colore = f"{restano} video", ROSSO if not restano else GIALLO if restano < pieno / 5 else TESTO
@@ -1027,7 +1077,7 @@ class App(tk.Tk):
                 self.avvisa_una_volta(f"blocco{m.blocchi}", "YouTube ha messo un limite" if m.blocchi < 2 else "YouTube blocca ancora", f"Mi fermo e riparto da solo tra {int(ferma / 60) + 1} min. Mancano {mancano} video.")
             elif m.ritmo_fino > time.time():
                 self.avvisa_una_volta("pausa", "Pausa per non farmi bloccare", f"Riparto da solo tra {int(ferma / 60) + 1} min. Mancano {mancano} video.")
-            elif restano < pieno / 5 and mancano > restano:
+            elif not m.forzato and restano < pieno / 5 and mancano > restano:
                 self.avvisa_una_volta("vicino", "Vicino al limite di YouTube", f"Ancora circa {restano} video, poi faccio una pausa e riparto da solo. Ne mancano {mancano}.")
         self.after(1000, self.margine)
 
@@ -1413,24 +1463,48 @@ class App(tk.Tk):
             n = sum(self.stati.get(i) == "errore" for i in self.motore.eta)
             if n and not self.motore.account:
                 t += f" {n} con limite di età: accendi «Account Firefox» e premi Scarica."
-        elif self.motore.pausa_fino > time.time():
-            t += f". YouTube ha messo un limite: riparto da solo tra {int((self.motore.pausa_fino - time.time()) / 60) + 1} min"
-        elif self.motore.ritmo_fino > time.time():
-            t += f". Rallento per non farmi bloccare: prossimo video tra {int((self.motore.ritmo_fino - time.time()) / 60) + 1} min"
+        elif max(self.motore.pausa_fino, self.motore.ritmo_fino) > time.time():
+            m = self.motore
+            partenze, vuoto = m.ritmo.piano(max(1, tot - chiusi), m.costo, m.pausa_fino)
+            primi = sum(p < partenze[0] + 120 for p in partenze)
+            tempo = durata((partenze[-1] - time.time()) / 60 + 1)
+            fine = f"fine verso le {ore(partenze[-1] + 60)}"
+            if m.pausa_fino > time.time():
+                t += (f". Blocco di YouTube: riprovo alle {ore(partenze[0])}, {fine}. "
+                      f"Per un altro blocco grosso (circa {RICHIESTE_ORA // m.costo} video) aspetta le {ore(max(vuoto, m.pausa_fino))}")
+            else:
+                t += f". Pausa dell'app, non di YouTube: riparto alle {ore(partenze[0])} con {primi} video, {fine}"
         elif fatti_ora >= 3:
             minuti = (time.time() - self.inizio) / fatti_ora * (tot - chiusi) / 60
-            minuti = max(minuti, self.motore.ritmo.attesa_per((tot - chiusi) * MODI[0][0])[1] / 60)  # conta anche le pause
-            tempo = f"{int(minuti // 60)} h {int(minuti % 60)} min" if minuti >= 60 else f"{int(minuti) + 1} min"
+            if not self.motore.forzato and tot > chiusi:  # conta anche le pause
+                minuti = max(minuti, (self.motore.ritmo.piano(tot - chiusi, self.motore.costo)[0][-1] - time.time()) / 60)
+            tempo = durata(minuti)
             t += f". Mancano circa {tempo}"
+        if not finito and self.motore.forzato:
+            t += ". Vado senza freno: se YouTube blocca mi fermo da solo"
         vel = sum(list(self.motore.velocita.values())) / 1024 ** 2
         for k, testo in (("fatti", f"{c['gia'] + c['fatto']} / {tot}"), ("errori", c["errore"]),
                          ("vel", f"{vel:.1f} MB/s".replace(".", ",") if vel and not finito else "–"),
                          ("tempo", "–" if finito else tempo)):
             self.riquadro[k].configure(text=testo)
+        m = self.motore
+        self.pulsante_riparti(not finito and not m.stop.is_set() and max(m.pausa_fino, m.ritmo_fino) > time.time())
         self.riquadro["errori"].configure(foreground=ROSSO if c["errore"] else TESTO)
-        if self.avviso and not finito:
+        if self.avviso and not finito and not self.in_pausa and not self.motore.forzato:
             t += "." + self.avviso
         self.info.configure(text=t)
+
+    def pulsante_riparti(self, pausa):
+        """Durante una pausa il pulsante Scarica diventa «Riparti ora»."""
+        if pausa != self.in_pausa:
+            self.in_pausa = pausa
+            self.b_avvia.configure(text=" Riparti ora" if pausa else " Scarica", command=self.riparti if pausa else self.avvia,
+                                   state="normal" if pausa else "disabled")
+
+    def riparti(self):
+        if self.motore:
+            self.motore.forza()
+            self.riepilogo()
 
     def ferma(self):
         if self.motore:
