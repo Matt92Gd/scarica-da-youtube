@@ -53,10 +53,12 @@ jobs:
           gh release download -R denoland/deno -p deno-x86_64-pc-windows-msvc.zip -p deno-x86_64-pc-windows-msvc.zip.sha256sum -D scarichi
           if ($LASTEXITCODE) { throw "deno" }
           Confronta scarichi\deno-x86_64-pc-windows-msvc.zip scarichi\deno-x86_64-pc-windows-msvc.zip.sha256sum
-          curl.exe -fsSL --retry 3 -o scarichi\ffmpeg.zip https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+          $r = gh release view -R GyanD/codexffmpeg --json assets | ConvertFrom-Json
+          $a = $r.assets | Where-Object name -match '^ffmpeg-[\d.]+-essentials_build\.zip$' | Select-Object -First 1
+          if (-not $a -or -not $a.digest) { throw "ffmpeg non trovato" }
+          gh release download -R GyanD/codexffmpeg -p $a.name -O scarichi\ffmpeg.zip
           if ($LASTEXITCODE) { throw "ffmpeg" }
-          curl.exe -fsSL --retry 3 -o scarichi\ffmpeg.sha256 https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256
-          if ($LASTEXITCODE) { throw "ffmpeg sha256" }
+          $a.digest | Set-Content scarichi\ffmpeg.sha256
           Confronta scarichi\ffmpeg.zip scarichi\ffmpeg.sha256
           Copy-Item scarichi\yt-dlp.exe $s
           Expand-Archive scarichi\deno-x86_64-pc-windows-msvc.zip $s
