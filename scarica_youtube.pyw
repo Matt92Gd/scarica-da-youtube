@@ -49,7 +49,13 @@ def cartella_download():
 YT = cerca("yt-dlp.exe")
 FFMPEG = os.path.dirname(cerca("ffmpeg.exe"))
 DENO = os.path.join(STRUMENTI, "deno.exe")
-if os.path.basename(QUI) == "App" and os.path.exists(os.path.join(QUI, "..", "gia-scaricati.txt")):
+portatile = next((sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == "--portatile"), None)
+if portatile:
+    DATI = os.path.abspath(portatile)
+    ELENCHI = os.path.dirname(DATI)
+    PARTENZA = ELENCHI
+    os.makedirs(DATI, exist_ok=True)
+elif os.path.basename(QUI) == "App" and os.path.exists(os.path.join(QUI, "..", "gia-scaricati.txt")):
     # versione portatile: programma in «App», elenchi e download nella cartella che la contiene
     DATI, ELENCHI = QUI, os.path.dirname(QUI)
     PARTENZA = ELENCHI
@@ -191,6 +197,10 @@ def avvisa(titolo, testo, suono=None):
         pass
 
 
+def versione_num(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or ""))
+
+
 def versioni():
     """(versione di yt-dlp installata, ultima disponibile); testi vuoti se non si riesce a sapere."""
     def chiedi(cmd):
@@ -310,8 +320,9 @@ class Ritmo:
                         return t + 3600 - ora + 1
             self.dati.append((ora, n))
             try:
-                with open(RITMO, "w", encoding="utf-8") as f:
+                with open(RITMO + ".tmp", "w", encoding="utf-8") as f:
                     json.dump(self.dati, f)
+                os.replace(RITMO + ".tmp", RITMO)
             except OSError:
                 pass
             return 0
@@ -1520,7 +1531,7 @@ class App(tk.Tk):
                 self.after(300, guarda)
                 return
             mia, nuova = esiti.get()
-            if mia and nuova > mia:
+            if mia and versione_num(nuova) > versione_num(mia):
                 ttk.Style(self).configure("Fuori.Accento.TButton", background=SFONDO)
                 self.b_agg.configure(text=" Aggiorna ora", style="Fuori.Accento.TButton")
                 if not self.motore and not self.stati:
@@ -1545,7 +1556,7 @@ class App(tk.Tk):
                 self.after(200, guarda)
                 return
             mia, nuova = esiti.get()
-            if nuova > mia:
+            if versione_num(nuova) > versione_num(mia):
                 self.info.configure(text=f"Non sono riuscito ad aggiornare yt-dlp: hai la {mia}, c'è la {nuova}. Riprova più tardi.")
             else:
                 self.info.configure(text=f"yt-dlp è aggiornato: versione {mia}.")
